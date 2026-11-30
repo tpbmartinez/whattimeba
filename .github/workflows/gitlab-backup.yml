@@ -1,0 +1,51 @@
+name: Back up to GitLab
+on:
+  push:
+  workflow_dispatch:
+  schedule:
+    - cron: '37 19 * * *'
+
+permissions:
+  contents: read
+concurrency:
+  group: gitlab-backup
+  cancel-in-progress: false
+
+jobs:
+  backup:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Copy and verify branches and tags
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BACKUP_KEY: ${{ secrets.GITLAB_BACKUP_SSH_KEY }}
+        run: |
+          set -euo pipefail
+          umask 077
+          work=$(mktemp -d)
+          trap 'rm -rf "$work"' EXIT
+          cd "$work"
+          printf '%s\n' "$BACKUP_KEY" > key
+          unset BACKUP_KEY
+          printf '%s\n' 'gitlab.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAfuCHKVTjquxvt6CM6tdG4SLp1Btn/nOeHHE5UOzRdf' > known_hosts
+          export GIT_SSH_COMMAND="ssh -i $work/key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$work/known_hosts"
+          gh auth setup-git
+          git init --bare backup.git
+          cd backup.git
+          git remote add source "https://github.com/$GITHUB_REPOSITORY.git"
+          git remote add backup "git@gitlab.com:$GITHUB_REPOSITORY.git"
+          git fetch --no-tags source 'refs/heads/*:refs/heads/*' 'refs/tags/*:refs/tags/*'
+          git fsck --full --no-dangling
+          git lfs fetch --all source
+          git lfs push --all backup
+          git push --atomic -o ci.skip backup 'refs/heads/*:refs/heads/*' 'refs/tags/*:refs/tags/*'
+          git for-each-ref --format='%(objectname)%09%(refname)' refs/heads refs/tags | LC_ALL=C sort > "$work/source"
+          git ls-remote --refs --heads --tags backup | LC_ALL=C sort > "$work/destination"
+          LC_ALL=C comm -23 "$work/source" "$work/destination" > "$work/missing"
+          if [[ -s "$work/missing" ]]; then
+            echo "::error::GitLab branch or tag hashes differ from the fetched GitHub snapshot"
+            exit 1
+          fi
+          echo "Verified $(wc -l < "$work/source") branch and tag references in GitLab." >> "$GITHUB_STEP_SUMMARY"
